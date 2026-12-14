@@ -1,0 +1,111 @@
+"""
+24hpf nuclei: baseline (pretrained cpsam) -> fine-tune 50 epochs -> evaluate fine-tuned.
+Run from the Cellpose_I_Hope environment:  python train_24hpf_50ep.py
+"""
+import gc
+import json
+import os
+
+import numpy as np
+import torch
+from cellpose import io, metrics, models, train
+
+io.logger_setup()
+
+# ---------------------------------------------------------------- paths
+base = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents"
+        r"\MS202 Cellular Decision Making\Zebra Fish Files"
+        r"\24hpf.02_Substack_For_Training")
+train_dir = base + r"\Individual Slides\Train_Loss"
+test_dir = base + r"\Individual Slides\Test_Loss"
+
+MODEL_NAME = "zf_24hpf_v2"      # new name so v1 (5-epoch test) is not overwritten
+N_EPOCHS = 50
+THRESHOLDS = [0.5, 0.75, 0.9]
+
+# ---------------------------------------------------------------- data
+images, labels, names, test_images, test_labels, test_names = io.load_train_test_data(
+    train_dir, test_dir, mask_filter="_seg.npy"
+)
+print(f"{len(images)} train images, {len(test_images)} test images")
+
+
+def eval_ap(model, tag):
+    """Segment the test slides and return AP at each threshold."""
+    print(f"\n=== Evaluating: {tag} ===")
+    masks_pred = model.eval(test_images, batch_size=1)[0]
+    ap = metrics.average_precision(test_labels, masks_pred, threshold=THRESHOLDS)[0]
+    ap_mean = ap.mean(axis=0)
+    print(f"AP @ {THRESHOLDS}: {ap_mean}")
+    return [float(x) for x in ap_mean]
+
+
+def free_gpu():
+    gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+results = {}
+
+# ---------------------------------------------------------------- 1. baseline
+baseline_model = models.CellposeModel(gpu=True, pretrained_model="cpsam")
+results["baseline_cpsam_AP"] = eval_ap(baseline_model, "pretrained cpsam (no fine-tuning)")
+with open(base + r"\ap_results.json", "w") as f:       # saved immediately
+    json.dump(results, f, indent=2)
+del baseline_model
+free_gpu()
+
+# ---------------------------------------------------------------- 2. train
+model = models.CellposeModel(gpu=True, pretrained_model="cpsam")
+model_path, train_losses, test_losses = train.train_seg(
+    model.net,
+    train_data=images, train_labels=labels,
+    test_data=test_images, test_labels=test_labels,
+    batch_size=1,
+    n_epochs=N_EPOCHS,
+    learning_rate=1e-5,
+    weight_decay=0.1,
+    nimg_per_epoch=max(2, len(images)),
+    save_every=10,              # checkpoint written every 10 epochs
+    model_name=MODEL_NAME,
+    save_path=base,
+)
+print("Model saved to:", model_path)
+np.save(base + r"\losses_50ep.npy", {"train": train_losses, "test": test_losses})
+
+# ---------------------------------------------------------------- 3. evaluate fine-tuned
+del model
+free_gpu()
+tuned_model = models.CellposeModel(gpu=True, pretrained_model=str(model_path))
+results["finetuned_50ep_AP"] = eval_ap(tuned_model, f"fine-tuned {MODEL_NAME}")
+with open(base + r"\ap_results.json", "w") as f:
+    json.dump(results, f, indent=2)
+
+# ---------------------------------------------------------------- summary
+print("\n================ SUMMARY ================")
+print(f"{'':28s}" + "".join(f"AP@{t:<8}" for t in THRESHOLDS))
+for k, v in results.items():
+    print(f"{k:28s}" + "".join(f"{x:<11.3f}" for x in v))
+
+# ---------------------------------------------------------------- loss plot
+try:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    tr = np.asarray(train_losses)
+    te = np.asarray(test_losses)
+    ep = np.arange(len(tr))
+    plt.figure(figsize=(7, 4))
+    plt.plot(ep, tr, label="train loss")
+    mask = te > 0                      # test loss is only computed on some epochs
+    plt.plot(ep[mask], te[mask], "o-", label="test loss")
+    plt.xlabel("epoch")
+    plt.ylabel("loss")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(base + r"\loss_curve_50ep.png", dpi=150)
+    print("Saved loss_curve_50ep.png")
+except Exception as e:
+    print("Could not plot losses:", e)

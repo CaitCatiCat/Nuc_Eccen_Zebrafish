@@ -1,0 +1,38 @@
+import re
+import pandas as pd
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+
+CSV = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents\MS202 Cellular Decision Making"
+       r"\Zebra Fish Files\72hpf.01_Substack_For_Training\evaluation\Gui_Default_Evaluation\per_slide_stats.csv")   # change if yours is elsewhere
+
+df = pd.read_csv(CSV)
+df["pct"] = df["median_pred_over_true_area"] * 100          # ratio -> percent
+
+def slide_no(name):                                         # sort slides by their last number
+    nums = re.findall(r"\d+", str(name))
+    return int(nums[-1]) if nums else 0
+
+LABELS = {"24model_on_24": "24hpf model", "72model_on_24": "72hpf model",
+          "24model_on_72": "24hpf model", "72model_on_72": "72hpf model"}
+
+def make_plot(tag, outfile):
+    d = df[df["slide"].str.contains(tag)].copy()           # slides with e.g. "72hpf" in the name
+    order = sorted(d["slide"].unique(), key=slide_no)
+    fig, ax = plt.subplots(figsize=(8, 5))
+    for job, g in d.groupby("job"):
+        g = g.set_index("slide").reindex(order)
+        ax.plot(order, g["pct"], marker="o", label=LABELS.get(job, job))
+    ax.axhline(100, color="grey", linestyle="--", linewidth=1)   # 100% = no size bias
+    ax.set_xlabel("Slide")
+    ax.set_ylabel("Median predicted area (% of annotated area)")
+    ax.set_title(f"Model size bias on {tag} test slides")
+    ax.legend(title="Model")
+    plt.xticks(rotation=45, ha="right")
+    fig.tight_layout()
+    fig.savefig(outfile, dpi=200)
+    print("saved", outfile)
+
+make_plot("72hpf", "bias_72hpf_slides.png")
+make_plot("24hpf", "bias_24hpf_slides.png")

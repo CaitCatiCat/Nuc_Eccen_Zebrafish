@@ -1,0 +1,182 @@
+"""
+Eccentricity of kept nuclei: 24hpf vs 72hpf.  Four images, from the two result folders:
+
+  For each result folder (mild_cellprob = primary run, default = cross-check run):
+    1. eccentricity_six_stacks_<tag>.png    one violin per stack (3 x 24hpf pastel oranges, 3 x 72hpf pastel blues)
+    2. eccentricity_timepoints_<tag>.png    two violins, 24hpf vs 72hpf (stacks pooled)
+
+Data: all_nuclei.csv, only rows with keep == True. Each nucleus is one data point.
+Under every plot: Brown-Forsythe test (equality of variances) and Welch ANOVA (difference in means).
+The timepoint figures add one extra row: a Welch t-test on the six stack means (3 vs 3), because nuclei within a
+stack are not independent and the stack is the real unit of replication.
+
+Eccentricity: 0 = a circle, towards 1 = a long, thin ellipse (from skimage regionprops).
+Run from the Cellpose_I_Hope environment:  python plot_eccentricity.py
+"""
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.colors as mc
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.patches import Patch
+from scipy import stats
+
+# ================================================================ SETTINGS
+ROOT = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents\MS202 Cellular Decision Making"
+        r"\Zebra Fish Files")
+RUNS = {"mild_cellprob": ROOT + r"\Full_Stack_Results_V2_mild_cellprob",     # primary run
+        "default": ROOT + r"\Full_Stack_Results_V2"}                          # sensitivity run
+VALUE = "eccentricity"                                                        # any numeric column of all_nuclei.csv
+ORANGES = ["#FFDDB8", "#FFC48C", "#F9A96A"]       # pastel orange range, one per 24hpf stack
+BLUES = ["#CFE4F7", "#A5CBEE", "#7DB1E2"]         # pastel blue range, one per 72hpf stack
+# ================================================================
+
+
+def darker(color, f=0.72):
+    r, g, b = mc.to_rgb(color)
+    return (r * f, g * f, b * f)
+
+
+def load(folder):
+    df = pd.read_csv(os.path.join(folder, "all_nuclei.csv"), usecols=["stack", "timepoint", "keep", VALUE])
+    df = df[df["keep"].astype(str).str.lower() == "true"].dropna(subset=[VALUE])
+    if df.empty:
+        raise SystemExit(f"No kept nuclei found in {folder}")
+    return df
+
+
+def groups_by_stack(df):
+    out, pos = [], 0.0
+    for tp, shades in (("24hpf", ORANGES), ("72hpf", BLUES)):
+        names = sorted(df.loc[df["timepoint"] == tp, "stack"].unique())
+        for i, s in enumerate(names):
+            out.append(dict(label=s, color=shades[i % len(shades)], pos=pos, v=df.loc[df["stack"] == s, VALUE].to_numpy(float)))
+            pos += 1
+        pos += 0.6
+    return out
+
+
+def groups_by_timepoint(df):
+    out, pos = [], 0.0
+    for tp, shades in (("24hpf", ORANGES), ("72hpf", BLUES)):
+        sub = df[df["timepoint"] == tp]
+        if len(sub):
+            k = sub["stack"].nunique()
+            out.append(dict(label=f"{tp}\n({k} stacks)", tp=tp, color=shades[1], pos=pos, v=sub[VALUE].to_numpy(float)))
+            pos += 1
+        pos += 0.6
+    return out
+
+
+def welch_anova(groups):
+    """Welch's one-way ANOVA (no equal-variance assumption). Returns F, df1, df2, p."""
+    k = len(groups)
+    n = np.array([len(g) for g in groups], float)
+    m = np.array([np.mean(g) for g in groups])
+    v = np.array([np.var(g, ddof=1) for g in groups])
+    w = n / v
+    mw = (w * m).sum() / w.sum()
+    lam = (((1 - w / w.sum()) ** 2) / (n - 1)).sum()
+    f = ((w * (m - mw) ** 2).sum() / (k - 1)) / (1 + 2 * (k - 2) / (k ** 2 - 1) * lam)
+    df2 = (k ** 2 - 1) / (3 * lam)
+    return f, k - 1, df2, stats.f.sf(f, k - 1, df2)
+
+
+def fmt_p(p):
+    return "< 0.001" if p < 0.001 else f"{p:.3f}"
+
+
+def test_rows(groups, stack_means=None):
+    vals = [g["v"] for g in groups]
+    k, N = len(vals), sum(len(v) for v in vals)
+    bf = stats.levene(*vals, center="median")                       # Brown-Forsythe
+    f, d1, d2, p = welch_anova(vals)
+    rows = [["Brown-Forsythe (equality of variances)", f"F({k - 1}, {N - k}) = {bf.statistic:.2f}", fmt_p(bf.pvalue)],
+            ["Welch ANOVA (difference in mean)", f"F({d1}, {d2:.1f}) = {f:.2f}", fmt_p(p)]]
+    for r in rows:
+        print("   ", r[0], "|", r[1], "| p", r[2])
+    return rows
+
+
+def draw(groups, rows, outfile, mean_lines=()):
+    """mean_lines: (value, x_start, x_end) red dotted lines; each value is also written on the y axis in small red type."""
+    fig = plt.figure(figsize=(10, 7.6 if len(rows) == 2 else 7.9))
+    gs = fig.add_gridspec(2, 1, height_ratios=[5, 1.15 if len(rows) == 2 else 1.4], hspace=0.38)
+    ax, ax_tab = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
+
+    for g in groups:
+        v = g["v"]
+        vp = ax.violinplot([v], positions=[g["pos"]], widths=0.85, showextrema=False)
+        for b in vp["bodies"]:
+            b.set_facecolor(g["color"]); b.set_edgecolor(darker(g["color"])); b.set_alpha(1); b.set_linewidth(1.2)
+        q1, med, q3 = np.percentile(v, [25, 50, 75])
+        ax.plot([g["pos"]] * 2, [q1, q3], color=darker(g["color"]), lw=4, solid_capstyle="butt", zorder=3)   # IQR
+        ax.scatter([g["pos"]], [med], s=22, color="white", edgecolor=darker(g["color"]), zorder=4)          # median
+    for val, x0, x1 in mean_lines:
+        ax.plot([x0, x1], [val, val], color="red", ls=":", lw=1.8, zorder=5)
+    if mean_lines:                                                  # red value on the y axis, replacing any tick it would overlap
+        vals = [m[0] for m in mean_lines]
+        ticks = [t for t in ax.get_yticks() if 0 <= t <= 1 and all(abs(t - v) > 0.04 for v in vals)]
+        ax.set_yticks(sorted(ticks + vals))
+        ax.set_ylim(top=1.0)
+        for lab, t in zip(ax.get_yticklabels(), ax.get_yticks()):
+            if any(abs(t - v) < 1e-9 for v in vals):
+                lab.set_color("red"); lab.set_fontsize(7)
+        ax.set_yticklabels([f"{t:.3f}" if any(abs(t - v) < 1e-9 for v in vals) else f"{t:g}" for t in ax.get_yticks()])
+        for lab, t in zip(ax.get_yticklabels(), ax.get_yticks()):
+            if any(abs(t - v) < 1e-9 for v in vals):
+                lab.set_color("red"); lab.set_fontsize(7)
+    ax.set_xticks([g["pos"] for g in groups])
+    ax.set_xticklabels([f"{g['label']}\nn = {len(g['v']):,}" for g in groups])
+    ax.set_ylabel(VALUE.capitalize())                               # no plot title
+    ax.set_ylim(top=1.0)
+    handles = [Patch(facecolor=ORANGES[1], edgecolor=darker(ORANGES[1]), label="24hpf"),
+               Patch(facecolor=BLUES[1], edgecolor=darker(BLUES[1]), label="72hpf")]
+    if mean_lines:
+        handles.append(plt.Line2D([], [], color="red", ls=":", lw=1.8, label="Mean of stack means"))
+    ax.legend(handles=handles, title="Timepoint", loc="center left", bbox_to_anchor=(1.02, 0.5), frameon=False)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+    ax_tab.axis("off")
+    tab = ax_tab.table(cellText=rows, colLabels=[f"Test ({VALUE}, kept nuclei, {len(groups)} groups)", "Statistic", "p"],
+                       colWidths=[0.5, 0.3, 0.12], loc="center", cellLoc="left")
+    tab.auto_set_font_size(False)
+    tab.set_fontsize(9)
+    tab.scale(1, 1.5)
+    for (r, c), cell in tab.get_celld().items():
+        cell.set_edgecolor("#999999")
+        if r == 0:
+            cell.set_facecolor("#F0F0F0"); cell.set_text_props(weight="bold")
+    fig.savefig(outfile, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print("    saved", outfile)
+
+
+def main():
+    for tag, folder in RUNS.items():
+        print(f"\n=== {tag} ===")
+        df = load(folder)
+
+        print("  six stacks")
+        six = groups_by_stack(df)
+        stack_means = df.groupby("stack")[VALUE].mean()
+        grand = stack_means.mean()                                   # mean of the six stack means
+        print(f"    mean of the six stack means: {grand:.4f}")
+        draw(six, test_rows(six), os.path.join(folder, f"{VALUE}_six_stacks_{tag}.png"),
+             mean_lines=[(grand, six[0]["pos"] - 0.5, six[-1]["pos"] + 0.5)])
+
+        print("  24hpf vs 72hpf")
+        tps = groups_by_timepoint(df)
+        means = df.groupby(["timepoint", "stack"])[VALUE].mean()
+        sm = (means.loc["24hpf"].to_numpy(), means.loc["72hpf"].to_numpy())
+        grand_tp = df.groupby("stack")[VALUE].mean().mean()          # mean of the six stack means (= mean of the two timepoint means)
+        lines = [(grand_tp, tps[0]["pos"] - 0.5, tps[-1]["pos"] + 0.5)]
+        print(f"    mean of stack means (both timepoints): {grand_tp:.4f}")
+        draw(tps, test_rows(tps, sm), os.path.join(folder, f"{VALUE}_timepoints_{tag}.png"), mean_lines=lines)
+
+if __name__ == "__main__":
+    main()

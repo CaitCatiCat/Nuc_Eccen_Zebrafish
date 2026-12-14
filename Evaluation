@@ -1,0 +1,177 @@
+"""
+Evaluation pipeline for the 24hpf and 72hpf models.
+
+Each (model, test set) pair is segmented ONCE. The masks are cached to disk and reused for:
+  1. AP scores
+  2. Size bias: predicted vs hand-annotated nucleus area
+  3. Overlay images (annotated outlines | predicted outlines)
+
+Replaces compare_24_vs_72.py. Run from the Cellpose_I_Hope environment:
+    python evaluate_pipeline.py
+Re-running is fast: anything already segmented is loaded from the cache.
+"""
+import csv
+import gc
+import glob
+import json
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+from cellpose import io, metrics, models
+
+io.logger_setup()
+
+# ---------------------------------------------------------------- settings
+root = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents"
+        r"\MS202 Cellular Decision Making\Zebra Fish Files")
+base24 = root + r"\24hpf.02_Substack_For_Training"
+base72 = root + r"\72hpf.01_Substack_For_Training"
+
+# None = auto-find in the models folder. If you renamed the 24hpf model, paste its full path here.
+MODEL_24 = base24 + r"\models\zf_24hpf_v2-50e"
+MODEL_72 = base72 + r"\models\zf_72hpf_v1"
+
+INCLUDE_CROSS = True            # also run 24hpf model on 72hpf slides and 72hpf model on 24hpf slides
+THRESHOLDS = [0.5, 0.75, 0.9]
+OUT = base72 + r"\evaluation"   # everything is written here
+os.makedirs(OUT + r"\overlays", exist_ok=True)
+os.makedirs(OUT + r"\cache", exist_ok=True)
+
+
+def find_model(base, tag):
+    folder = base + r"\models"
+    files = [f for f in glob.glob(folder + r"\*") if os.path.isfile(f)
+             and not f.endswith((".npy", ".png", ".json", ".txt", ".csv"))]
+    print(f"Models in {folder}:", [os.path.basename(f) for f in files])
+    hits = [f for f in files if tag in os.path.basename(f)]
+    if len(hits) == 1:
+        return hits[0]
+    raise SystemExit(f"Could not pick one {tag} model automatically. "
+                     f"Set MODEL_{tag[:2]} at the top to the full path of the right file (the 50-epoch one).")
+
+
+m24 = MODEL_24 or find_model(base24, "24hpf")
+test24 = base24 + r"\Individual Slides\Test_Loss"
+test72 = base72 + r"\Individual Slides\Test_Loss"
+
+# (job name, model path, test folder)
+JOBS = [
+    ("72model_on_72", MODEL_72, test72),
+    ("24model_on_24", m24, test24),
+]
+if INCLUDE_CROSS:
+    JOBS += [("24model_on_72", m24, test72), ("72model_on_24", MODEL_72, test24)]
+
+
+# ---------------------------------------------------------------- helpers
+def squeeze2d(a):
+    a = np.squeeze(np.asarray(a))
+    if a.ndim == 3:                       # channel-first or channel-last: take first channel
+        a = a[..., 0] if a.shape[-1] <= 4 else a[0]
+    return a
+
+
+def boundaries(lab):
+    b = np.zeros(lab.shape, bool)
+    b[:-1, :] |= lab[:-1, :] != lab[1:, :]
+    b[:, :-1] |= lab[:, :-1] != lab[:, 1:]
+    return b & (lab > 0)
+
+
+def matched_area_ratios(true, pred):
+    """Predicted/true area for each annotated nucleus matched to a prediction at IoU >= 0.5."""
+    t = true.astype(np.int64).ravel()
+    p = pred.astype(np.int64).ravel()
+    area_t, area_p = np.bincount(t), np.bincount(p)
+    sel = (t > 0) & (p > 0)
+    key = t[sel] * (p.max() + 1) + p[sel]
+    uk, inter = np.unique(key, return_counts=True)
+    ti, pi = uk // (p.max() + 1), uk % (p.max() + 1)
+    iou = inter / (area_t[ti] + area_p[pi] - inter)
+    ok = iou >= 0.5
+    return area_p[pi[ok]] / area_t[ti[ok]]
+
+
+def overlay(img, true, pred, path, title):
+    img = img.astype(float)
+    lo, hi = np.percentile(img, [1, 99])
+    g = np.clip((img - lo) / (hi - lo + 1e-9), 0, 1)
+    left = np.dstack([g, g, g])
+    right = left.copy()
+    left[boundaries(true)] = [0, 1, 0]      # green = hand annotation
+    right[boundaries(pred)] = [1, 0, 0]     # red = model prediction
+    plt.imsave(path, np.concatenate([left, right], axis=1))
+
+
+def segment(job, model_path, test_dir):
+    """Return images, true labels, names, predicted masks (from cache if already done)."""
+    images, labels, names = io.load_images_labels(test_dir, mask_filter="_seg.npy")
+    cache = OUT + rf"\cache\{job}_masks.npy"
+    if os.path.exists(cache):
+        print(f"{job}: loading cached masks")
+        preds = list(np.load(cache, allow_pickle=True))
+    else:
+        print(f"\n=== {job}: segmenting {len(images)} slides ===")
+        model = models.CellposeModel(gpu=True, pretrained_model=model_path)
+        preds = model.eval(images, batch_size=1)[0]
+        np.save(cache, np.array([squeeze2d(p) for p in preds], dtype=object), allow_pickle=True)
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return images, labels, names, preds
+
+
+# ---------------------------------------------------------------- run
+summary, rows = {}, []
+for job, model_path, test_dir in JOBS:
+    images, labels, names, preds = segment(job, model_path, test_dir)
+    trues = [squeeze2d(l) for l in labels]
+    preds = [squeeze2d(p) for p in preds]
+
+    ap = metrics.average_precision(trues, preds, threshold=THRESHOLDS)[0]
+    all_ratios = []
+    for img, t, p, name in zip(images, trues, preds, names):
+        slide = os.path.basename(str(name))
+        at = np.bincount(t.ravel())[1:]; at = at[at > 0]
+        ap_ = np.bincount(p.ravel())[1:]; ap_ = ap_[ap_ > 0]
+        r = matched_area_ratios(t, p)
+        all_ratios.append(r)
+        rows.append({
+            "job": job, "slide": slide, "n_annotated": len(at), "n_predicted": len(ap_),
+            "mean_area_annotated_px": round(float(at.mean()), 1) if len(at) else "",
+            "mean_area_predicted_px": round(float(ap_.mean()), 1) if len(ap_) else "",
+            "n_matched": len(r),
+            "median_pred_over_true_area": round(float(np.median(r)), 3) if len(r) else "",
+        })
+        overlay(squeeze2d(img), t, p, OUT + rf"\overlays\{job}_{slide}.png", f"{job} {slide}")
+
+    r_all = np.concatenate(all_ratios) if all_ratios else np.array([])
+    summary[job] = {
+        "AP": [float(x) for x in ap.mean(axis=0)],
+        "n_matched_nuclei": int(len(r_all)),
+        "median_pred_over_true_area": float(np.median(r_all)) if len(r_all) else None,
+        "mean_pred_over_true_area": float(r_all.mean()) if len(r_all) else None,
+    }
+    print(f"{job}: AP {summary[job]['AP']}  | median predicted/true area {summary[job]['median_pred_over_true_area']}")
+
+# ---------------------------------------------------------------- outputs
+with open(OUT + r"\per_slide_stats.csv", "w", newline="") as f:
+    w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
+    w.writeheader()
+    w.writerows(rows)
+with open(OUT + r"\summary.json", "w") as f:
+    json.dump(summary, f, indent=2)
+
+print("\n================ SUMMARY ================")
+print(f"{'job':18s}" + "".join(f"AP@{t:<7}" for t in THRESHOLDS) + "matched  pred/true area (median)")
+for job, s in summary.items():
+    med = s["median_pred_over_true_area"]
+    print(f"{job:18s}" + "".join(f"{x:<10.3f}" for x in s["AP"])
+          + f"{s['n_matched_nuclei']:<9d}" + (f"{med:.3f}" if med else "n/a"))
+print("\nSaved to:", OUT)
+print("  per_slide_stats.csv, summary.json, overlays\\*.png (left = annotated in green, right = predicted in red)")

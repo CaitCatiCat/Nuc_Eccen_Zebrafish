@@ -1,0 +1,242 @@
+"""
+Scatter of nuclear eccentricity by slice number, 24hpf and 72hpf OVERLAID on one set of axes.  One image per result folder.
+
+  x axis: slice number     y axis: eccentricity     one dot = one kept nucleus (keep == True in all_nuclei.csv)
+  Both timepoints share one plot: 24hpf in orange, 72hpf in blue. Dots are drawn in a random order so that neither
+  timepoint sits on top of the other.
+  Red dotted line = mean of the six stack means (same line in both panels), value written on the y axis in red.
+  Under the plot: Brown-Forsythe, Welch ANOVA, and a Welch t-test on the stack means (3 vs 3).
+
+Question this addresses: are there more elongated (non-spherical) nuclei at 72hpf than at 24hpf?
+Eccentricity: 0 = a circle, towards 1 = a long, thin ellipse (skimage regionprops, 2D cross-section of the nucleus).
+
+Outputs:  <results folder>/eccentricity_scatter_overlay_<tag>.png   for the mild_cellprob run and the default run.
+Run from the Cellpose_I_Hope environment:  python plot_eccentricity_scatter_overlay.py
+"""
+import os
+import textwrap
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.colors as mc
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from matplotlib.patches import Patch
+from scipy import stats
+from scipy.ndimage import gaussian_filter
+
+# ================================================================ SETTINGS
+ROOT = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents\MS202 Cellular Decision Making"
+        r"\Zebra Fish Files")
+RUNS = {"mild_cellprob": ROOT + r"\Full_Stack_Results_V2_mild_cellprob",     # primary run
+        "default": ROOT + r"\Full_Stack_Results_V2"}                          # sensitivity run
+VALUE = "eccentricity"                                                        # any numeric column of all_nuclei.csv
+ORANGES = ["#FFDDB8", "#FFC48C", "#F9A96A"]       # pastel orange range (the middle shade is used for 24hpf)
+BLUES = ["#CFE4F7", "#A5CBEE", "#7DB1E2"]         # pastel blue range (the darkest shade is used for 72hpf)
+FLIP_AXES = True                                  # True: eccentricity on the x axis, slice number on the y axis (slice 1 at the top)
+SHOW_DENSITY = True                               # coloured density shading behind the dots (where each timepoint lies mostly)
+BG_SMOOTH_SLICES = 9                              # smoothing along slice number, in slices; wider than the 10-slice sampling step
+BG_SMOOTH_VALUE = 0.03                            # smoothing along eccentricity
+BG_MAX_ALPHA = 0.65                               # strength of the darkest shading
+BG_NORMALISE = "overall"                          # "overall": each timepoint scaled to its own peak
+                                                  # "per_slice": each slice scaled separately (shows the shape at every depth,
+                                                  #   ignoring how many nuclei there are; noisier where few stacks reach)
+BIN_WIDTH = 0.2                                   # eccentricity bins for the table beside the legend
+DOT_SIZE = 6                                      # marker area
+DOT_ALPHA = 0.45                                  # lower if the cloud is too dense to read
+DARKEN = 0.85                                     # dots are the pastel colours darkened a little so they stay visible
+# ================================================================
+
+
+def darker(color, f=0.72):
+    r, g, b = mc.to_rgb(color)
+    return (r * f, g * f, b * f)
+
+
+def load(folder):
+    df = pd.read_csv(os.path.join(folder, "all_nuclei.csv"), usecols=["stack", "timepoint", "slice", "keep", VALUE])
+    df = df[df["keep"].astype(str).str.lower() == "true"].dropna(subset=[VALUE, "slice"])
+    if df.empty:
+        raise SystemExit(f"No kept nuclei found in {folder}")
+    return df
+
+
+def welch_anova(groups):
+    """Welch's one-way ANOVA (no equal-variance assumption). Returns F, df1, df2, p."""
+    k = len(groups)
+    n = np.array([len(g) for g in groups], float)
+    m = np.array([np.mean(g) for g in groups])
+    v = np.array([np.var(g, ddof=1) for g in groups])
+    w = n / v
+    mw = (w * m).sum() / w.sum()
+    lam = (((1 - w / w.sum()) ** 2) / (n - 1)).sum()
+    f = ((w * (m - mw) ** 2).sum() / (k - 1)) / (1 + 2 * (k - 2) / (k ** 2 - 1) * lam)
+    df2 = (k ** 2 - 1) / (3 * lam)
+    return f, k - 1, df2, stats.f.sf(f, k - 1, df2)
+
+
+def fmt_p(p):
+    return "< 0.001" if p < 0.001 else f"{p:.3f}"
+
+def ks_normality(x, n_sim=2000, seed=0):
+    """Kolmogorov-Smirnov D against a normal with the sample's own mean and SD,
+    with a Lilliefors (Monte Carlo) p-value, the same idea as SPSS's K-S with Lilliefors correction."""
+    x = np.asarray(x, float)
+    n = len(x)
+    d = stats.kstest((x - x.mean()) / x.std(ddof=1), "norm").statistic
+    sims = np.array([stats.kstest((s - s.mean()) / s.std(ddof=1), "norm").statistic
+                     for s in np.random.default_rng(seed).standard_normal((n_sim, n))])
+    return d, (1 + np.sum(sims >= d)) / (n_sim + 1)
+
+def test_rows(df):
+    a = df.loc[df["timepoint"] == "24hpf", VALUE].to_numpy(float)
+    b = df.loc[df["timepoint"] == "72hpf", VALUE].to_numpy(float)
+    bf = stats.levene(a, b, center="median")                        # Brown-Forsythe
+    f, d1, d2, p = welch_anova([a, b])
+    means = df.groupby(["timepoint", "stack"])[VALUE].mean()
+    ma, mb = means.loc["24hpf"].to_numpy(), means.loc["72hpf"].to_numpy()
+    t = stats.ttest_ind(ma, mb, equal_var=False)                     # stack is the unit of replication
+    rows = [["Brown-Forsythe (equality of variances)", f"F(1, {len(a) + len(b) - 2}) = {bf.statistic:.2f}", fmt_p(bf.pvalue)],
+            ["Welch ANOVA (difference in mean)", f"F({d1}, {d2:.1f}) = {f:.2f}", fmt_p(p)],
+            ["Mean of stack means: 24hpf | 72hpf", f"{ma.mean():.3f} | {mb.mean():.3f}", ""]]
+    for name, x in (("24hpf", a), ("72hpf", b)):
+        d, p = ks_normality(x)
+        rows.append([f"K-S normality: {name}", f"D = {d:.3f} (n = {len(x):,})", fmt_p(p)])
+    for r in rows:
+        print("   ", r[0], "|", r[1], "| p", r[2])
+    return rows
+
+
+def density_layer(df, tp, color, smax, nbins=200):
+    """RGBA image of the smoothed density of one timepoint, shape (eccentricity bins, slice bins)."""
+    sub = df[df["timepoint"] == tp]
+    H, _, _ = np.histogram2d(sub[VALUE], sub["slice"], bins=[nbins, int(smax) + 1],
+                             range=[[0, 1], [0, smax + 1]])
+    H = gaussian_filter(H, sigma=[BG_SMOOTH_VALUE * nbins, BG_SMOOTH_SLICES], mode="constant")
+    if BG_NORMALISE == "per_slice":
+        peak = H.max(axis=0, keepdims=True)
+        H = np.where(peak > 0.02 * H.max(), H / np.maximum(peak, 1e-12), 0)
+    else:
+        H = H / H.max()
+    rgba = np.zeros(H.shape + (4,))
+    rgba[..., :3] = mc.to_rgb(color)
+    rgba[..., 3] = BG_MAX_ALPHA * H ** 0.7                             # gamma < 1 keeps the faint edges visible
+    return rgba
+
+
+def bin_table(df):
+    """% of each timepoint's nuclei in every eccentricity bin, and the 24hpf | 72hpf split of the nuclei in each bin."""
+    edges = np.round(np.arange(0, 1 + BIN_WIDTH / 2, BIN_WIDTH), 6)
+    c24, _ = np.histogram(df.loc[df["timepoint"] == "24hpf", VALUE], bins=edges)
+    c72, _ = np.histogram(df.loc[df["timepoint"] == "72hpf", VALUE], bins=edges)
+    rows = []
+    for i in range(len(c24)):
+        both = c24[i] + c72[i]
+        split = f"{100 * c24[i] / both:.0f} | {100 * c72[i] / both:.0f}" if both else "-"
+        rows.append([f"{edges[i]:.1f}-{edges[i + 1]:.1f}", f"{100 * c24[i] / c24.sum():.1f}",
+                     f"{100 * c72[i] / c72.sum():.1f}", split])
+    rows.append(["Total", "100", "100", f"n = {c24.sum():,} | {c72.sum():,}"])
+    print("    Eccentricity bins (% of timepoint | split 24|72 within bin):")
+    for r in rows:
+        print("     ", *r, sep="  ")
+    return rows
+
+
+def draw(df, rows, outfile):
+    fig = plt.figure(figsize=(13, 7.4))
+    gs = fig.add_gridspec(1, 2, width_ratios=[1.9, 1.2], wspace=0.06)
+    ax = fig.add_subplot(gs[0])
+    right = gs[1].subgridspec(2, 1, height_ratios=[1, 1], hspace=0.04)       # stats test on top, % table underneath
+    ax_tab, ax_bins = fig.add_subplot(right[0]), fig.add_subplot(right[1])
+
+    grand = df.groupby("stack")[VALUE].mean().mean()                  # mean of the six stack means
+    rng = np.random.default_rng(0)
+    colors = {"24hpf": darker(ORANGES[2], DARKEN), "72hpf": darker(BLUES[2], DARKEN)}
+    d = df.sample(frac=1, random_state=0)                              # random draw order
+    smax = float(df["slice"].max())
+    shade_colors = {"24hpf": ORANGES[2], "72hpf": BLUES[2]}
+    if SHOW_DENSITY:
+        for tp in ("24hpf", "72hpf"):
+            img = density_layer(df, tp, shade_colors[tp], smax)
+            if FLIP_AXES:
+                ax.imshow(img.transpose(1, 0, 2), origin="lower", extent=(0, 1, 0, smax + 1), aspect="auto",
+                          interpolation="bilinear", zorder=0)
+            else:
+                ax.imshow(img, origin="lower", extent=(0, smax + 1, 0, 1), aspect="auto",
+                          interpolation="bilinear", zorder=0)
+    xs = d["slice"] + rng.uniform(-1.5, 1.5, len(d))
+    cols = d["timepoint"].map(colors).tolist()
+    if FLIP_AXES:
+        ax.scatter(d[VALUE], xs, s=DOT_SIZE, alpha=DOT_ALPHA * (0.8 if SHOW_DENSITY else 1), color=cols, linewidths=0, rasterized=True)
+        ax.axvline(grand, color="red", ls=":", lw=1.8, zorder=5)
+        ax.set_xlabel(VALUE.capitalize()); ax.set_ylabel("Slice number")
+        ax.set_xlim(0, 1.0); ax.invert_yaxis()
+        value_axis, get_t, set_t, set_l, get_l = ax.xaxis, ax.get_xticks, ax.set_xticks, ax.set_xticklabels, ax.get_xticklabels
+    else:
+        ax.scatter(xs, d[VALUE], s=DOT_SIZE, alpha=DOT_ALPHA * (0.8 if SHOW_DENSITY else 1), color=cols, linewidths=0, rasterized=True)
+        ax.axhline(grand, color="red", ls=":", lw=1.8, zorder=5)
+        ax.set_xlabel("Slice number"); ax.set_ylabel(VALUE.capitalize())          # no plot title
+        ax.set_ylim(0, 1.0)
+        value_axis, get_t, set_t, set_l, get_l = ax.yaxis, ax.get_yticks, ax.set_yticks, ax.set_yticklabels, ax.get_yticklabels
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+    # red value on the eccentricity axis, replacing any tick it would overlap
+    ticks = [t for t in get_t() if 0 <= t <= 1 and abs(t - grand) > 0.04]
+    set_t(sorted(ticks + [grand]))
+    set_l([f"{t:.3f}" if abs(t - grand) < 1e-9 else f"{t:g}" for t in get_t()])
+    for lab, t in zip(get_l(), get_t()):
+        if abs(t - grand) < 1e-9:
+            lab.set_color("red"); lab.set_fontsize(7)
+
+    n24, n72 = (df["timepoint"] == "24hpf").sum(), (df["timepoint"] == "72hpf").sum()
+    handles = [plt.Line2D([], [], marker="o", ls="", color=colors["24hpf"], markersize=7, label=f"24hpf (n = {n24:,})"),
+               plt.Line2D([], [], marker="o", ls="", color=colors["72hpf"], markersize=7, label=f"72hpf (n = {n72:,})"),
+               plt.Line2D([], [], color="red", ls=":", lw=1.8, label="Mean of stack means")]
+    if SHOW_DENSITY:
+        handles.append(Patch(facecolor="#DDDDDD", edgecolor="none", label="Shading = smoothed density"))
+    ax.legend(handles=handles, loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=len(handles), frameon=False,
+              columnspacing=1.6, handletextpad=0.4)
+
+    # % table, under the stats test
+    ax_bins.axis("off")
+    bt = ax_bins.table(cellText=bin_table(df), colLabels=["Eccentricity", "% of 24hpf", "% of 72hpf", "Split 24 | 72 (%)"],
+                       colWidths=[0.24, 0.22, 0.22, 0.32], loc="upper center", cellLoc="center")
+    bt.auto_set_font_size(False)
+    bt.set_fontsize(7.5)
+    bt.scale(1, 1.35)
+    for (r, c), cell in bt.get_celld().items():
+        cell.set_edgecolor("#BBBBBB")
+        if r == 0:
+            cell.set_facecolor("#F0F0F0"); cell.set_text_props(weight="bold")
+        elif c == 1:
+            cell.get_text().set_color(darker(ORANGES[2], 0.8))
+        elif c == 2:
+            cell.get_text().set_color(darker(BLUES[2], 0.8))
+
+    ax_tab.axis("off")
+    wrapped = [[textwrap.fill(r[0], 24), r[1], r[2]] for r in rows]
+    tab = ax_tab.table(cellText=wrapped, colLabels=["Test (kept nuclei)", "Statistic", "p"],
+                       colWidths=[0.42, 0.40, 0.18], loc="lower center", cellLoc="left")
+    tab.auto_set_font_size(False)
+    tab.set_fontsize(7)
+    tab.scale(1, 2.0)
+    for (r, c), cell in tab.get_celld().items():
+        cell.set_edgecolor("#999999")
+        if r == 0:
+            cell.set_facecolor("#F0F0F0"); cell.set_text_props(weight="bold")
+    fig.savefig(outfile, dpi=200, bbox_inches="tight")
+    plt.close(fig)
+    print("    saved", outfile)
+
+
+def main():
+    for tag, folder in RUNS.items():
+        print(f"\n=== {tag} ===")
+        df = load(folder)
+        draw(df, test_rows(df), os.path.join(folder, f"{VALUE}_scatter_overlay{'_flipped' if FLIP_AXES else ''}{'_density' if SHOW_DENSITY else ''}_{tag}.png"))
+
+
+if __name__ == "__main__":
+    main()

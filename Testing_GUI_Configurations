@@ -1,0 +1,179 @@
+"""
+Does your GUI segmentation setup beat the Cellpose defaults?
+
+Scores the fine-tuned 24hpf model on the 24hpf and 72hpf test slides (4 each) under three profiles:
+  default         Cellpose defaults (already validated; masks reused from evaluate_pipeline.py if present)
+  gui_thresholds  flow_threshold 0.8, cellprob_threshold -2.5 (your GUI values), default normalisation
+  gui_full        everything from your GUI screenshot: diameter 170, flow 0.8, cellprob -2.5, niter 200,
+                  percentiles 5/99, tile_norm_blocksize 256, tile_norm_smooth3D 1, norm3D on
+
+For each profile it reports AP, predicted/annotated nucleus counts, and the area bias (median predicted/true
+area of matched nuclei), and saves profiles.json so segment_and_measure_stacks.py can use the winner
+with the correct bias correction.
+
+Run from the Cellpose_I_Hope environment:  python test_gui_settings.py
+About 8 slices x 100 s = 15 min per new profile (about 30 min in total if nothing stalls). Safe to restart.
+"""
+import csv
+import gc
+import json
+import os
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+
+# ================================================================ SETTINGS
+ROOT = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents"
+        r"\MS202 Cellular Decision Making\Zebra Fish Files")
+BASE24 = ROOT + r"\24hpf.02_Substack_For_Training"
+BASE72 = ROOT + r"\72hpf.01_Substack_For_Training"
+MODEL = BASE24 + r"\models\zf_24hpf_v2-50e"
+TEST_SETS = {"24hpf": BASE24 + r"\Individual Slides\Test_Loss",
+             "72hpf": BASE72 + r"\Individual Slides\Test_Loss"}
+OUT = BASE72 + r"\evaluation_gui_settings"
+OLD_CACHE = BASE72 + r"\evaluation\cache"            # masks from evaluate_pipeline.py (default settings)
+THRESHOLDS = [0.5, 0.75, 0.9]
+
+GUI_NORMALIZE = {"lowhigh": None, "percentile": [5.0, 99.0], "normalize": True, "norm3D": True,
+                 "sharpen_radius": 0.0, "smooth_radius": 0.0, "tile_norm_blocksize": 256.0,
+                 "tile_norm_smooth3D": 1.0, "invert": False}
+PROFILES = {
+    "default": {},
+    "gui_thresholds": {"flow_threshold": 0.8, "cellprob_threshold": -2.5},
+    "mild_cellprob": {"cellprob_threshold": -1.0},     # between the default (0) and your GUI value (-2.5)
+    "gui_full": {"diameter": 170, "flow_threshold": 0.8, "cellprob_threshold": -2.5, "niter": 200,
+                 "normalize": GUI_NORMALIZE},
+}
+# ================================================================
+
+
+def squeeze2d(a):
+    a = np.squeeze(np.asarray(a))
+    if a.ndim == 3:
+        a = a[..., 0] if a.shape[-1] <= 4 else a[0]
+    return a
+
+
+def boundaries(lab):
+    b = np.zeros(lab.shape, bool)
+    b[:-1, :] |= lab[:-1, :] != lab[1:, :]
+    b[:, :-1] |= lab[:, :-1] != lab[:, 1:]
+    return b & (lab > 0)
+
+
+def matched_area_ratios(true, pred):
+    """Predicted/true area for each annotated nucleus matched to a prediction at IoU >= 0.5."""
+    t = true.astype(np.int64).ravel()
+    p = pred.astype(np.int64).ravel()
+    area_t, area_p = np.bincount(t), np.bincount(p)
+    sel = (t > 0) & (p > 0)
+    if not sel.any():
+        return np.array([])
+    key = t[sel] * (p.max() + 1) + p[sel]
+    uk, inter = np.unique(key, return_counts=True)
+    ti, pi = uk // (p.max() + 1), uk % (p.max() + 1)
+    iou = inter / (area_t[ti] + area_p[pi] - inter)
+    ok = iou >= 0.5
+    return area_p[pi[ok]] / area_t[ti[ok]]
+
+
+def count_objects(lab):
+    a = np.bincount(lab.astype(np.int64).ravel())[1:]
+    return int((a > 0).sum())
+
+
+def overlay(img, true, pred, path):
+    img = img.astype(float)
+    lo, hi = np.percentile(img, [1, 99])
+    g = np.clip((img - lo) / (hi - lo + 1e-9), 0, 1)
+    left = np.dstack([g, g, g]); right = left.copy()
+    left[boundaries(true)] = [0, 1, 0]      # green = hand annotation
+    right[boundaries(pred)] = [1, 0, 0]     # red = model prediction
+    plt.imsave(path, np.concatenate([left, right], axis=1))
+
+
+def get_masks(profile, tp, images, model_holder):
+    """Predicted masks for one profile and test set: from cache if present, otherwise segment."""
+    cache = os.path.join(OUT, "cache", f"{profile}_{tp}.npy")
+    if os.path.exists(cache):
+        print(f"{profile} / {tp}: loading cached masks")
+        return list(np.load(cache, allow_pickle=True))
+    if profile == "default":                                     # reuse the earlier validated run
+        old = os.path.join(OLD_CACHE, f"24model_on_{tp[:2]}_masks.npy")
+        if os.path.exists(old):
+            print(f"{profile} / {tp}: reusing masks from evaluate_pipeline.py")
+            return list(np.load(old, allow_pickle=True))
+    print(f"\n=== {profile} / {tp}: segmenting {len(images)} slides ===", flush=True)
+    if model_holder.get("m") is None:
+        from cellpose import io, models
+        io.logger_setup()
+        model_holder["m"] = models.CellposeModel(gpu=True, pretrained_model=MODEL)
+    kwargs = dict(PROFILES[profile])
+    try:
+        preds = model_holder["m"].eval(images, batch_size=1, **kwargs)[0]
+    except TypeError as e:
+        raise SystemExit(f"Cellpose rejected a setting for profile '{profile}': {e}")
+    preds = [squeeze2d(p) for p in preds]
+    np.save(cache, np.array(preds, dtype=object), allow_pickle=True)
+    try:
+        import torch
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+    return preds
+
+
+def main():
+    from cellpose import io, metrics
+    os.makedirs(os.path.join(OUT, "cache"), exist_ok=True)
+    os.makedirs(os.path.join(OUT, "overlays"), exist_ok=True)
+
+    data = {}
+    for tp, folder in TEST_SETS.items():
+        images, labels, names = io.load_images_labels(folder, mask_filter="_seg.npy")
+        data[tp] = (images, [squeeze2d(l) for l in labels], [os.path.basename(str(n)) for n in names])
+        print(f"{tp}: {len(images)} test slides")
+
+    holder, results, rows = {}, {}, []
+    for profile in PROFILES:
+        results[profile] = {}
+        for tp, (images, trues, names) in data.items():
+            preds = get_masks(profile, tp, images, holder)
+            preds = [squeeze2d(p) for p in preds]
+            ap = metrics.average_precision(trues, preds, threshold=THRESHOLDS)[0].mean(axis=0)
+            ratios = np.concatenate([matched_area_ratios(t, p) for t, p in zip(trues, preds)])
+            n_true = sum(count_objects(t) for t in trues)
+            n_pred = sum(count_objects(p) for p in preds)
+            results[profile][tp] = {
+                "AP": [float(x) for x in ap], "n_annotated": n_true, "n_predicted": n_pred,
+                "n_matched": int(len(ratios)),
+                "median_pred_over_true_area": float(np.median(ratios)) if len(ratios) else None}
+            for img, t, p, nm in zip(images, trues, preds, names):
+                overlay(squeeze2d(img), t, p, os.path.join(OUT, "overlays", f"{profile}_{tp}_{nm}.png"))
+                rows.append([profile, tp, nm, count_objects(t), count_objects(p)])
+        with open(os.path.join(OUT, "profiles.json"), "w") as fh:            # saved after every profile
+            json.dump({k: {"kwargs": PROFILES[k], "results": v,
+                           "bias": {tp: v[tp]["median_pred_over_true_area"] for tp in v}}
+                       for k, v in results.items()}, fh, indent=2)
+
+    with open(os.path.join(OUT, "per_slide_counts.csv"), "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(["profile", "test_set", "slide", "n_annotated", "n_predicted"]); w.writerows(rows)
+
+    print("\n================ SUMMARY (24hpf model) ================")
+    print(f"{'profile':16s}{'test set':9s}{'AP@0.5':>8s}{'AP@0.75':>9s}{'AP@0.9':>8s}{'pred/annot':>12s}{'area ratio':>12s}")
+    for profile, per_tp in results.items():
+        for tp, r in per_tp.items():
+            ratio = r["median_pred_over_true_area"]
+            print(f"{profile:16s}{tp:9s}{r['AP'][0]:8.3f}{r['AP'][1]:9.3f}{r['AP'][2]:8.3f}"
+                  f"{r['n_predicted'] / max(r['n_annotated'], 1):12.2f}{(ratio if ratio else float('nan')):12.3f}")
+    print("\npred/annot = predicted nuclei / hand-annotated nuclei (far above 1 means many extra objects).")
+    print("area ratio = median predicted/true area of matched nuclei (1.00 = no size bias).")
+    print("Saved to", OUT)
+
+
+if __name__ == "__main__":
+    main()

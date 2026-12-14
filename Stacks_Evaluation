@@ -1,0 +1,409 @@
+"""
+GOAL
+----
+Compare nuclear size and shape between 24hpf and 72hpf zebrafish embryos (left-side myotome, nuclear channel).
+This script applies ONE validated model (zf_24hpf_v2-50e) to evenly spaced slices of all six full stacks
+(3 x 24hpf, 3 x 72hpf), measures every nucleus in micrometres, and summarises per stack, because the stack
+(embryo), not the nucleus, is the unit for statistics.
+
+STEPS
+-----
+1. Find the stacks, read pixel size / bit depth, plan which slices to segment (skipping training/test slices).
+2. Segment the planned slices on the GPU. Each mask is saved as soon as it finishes; restarting skips finished ones.
+3. Measure every nucleus (area, shape) and write CSV summaries, including area corrected for the model's size bias.
+
+RUN (from the Cellpose_I_Hope environment)
+    python segment_and_measure_stacks.py --check         # list stacks and planned slices, no GPU. DO THIS FIRST
+    python segment_and_measure_stacks.py                 # segment, then measure
+    python segment_and_measure_stacks.py --measure-only  # re-measure masks already on disk (no GPU)
+Needs scikit-image for the measurements:  pip install scikit-image
+"""
+import argparse
+import csv
+import glob
+import os
+import re
+import sys
+import time
+
+import numpy as np
+import tifffile
+
+# ================================================================ SETTINGS (from the input form)
+ROOT = (r"C:\Users\HelgePretorius\OneDrive - University of Warwick\Documents"
+        r"\MS202 Cellular Decision Making\Zebra Fish Files")
+STACK_DIRS = {                                   # timepoint -> folder of full stacks
+    "24hpf": ROOT + r"\24hpf Filtered Nuclei Stacks",
+    "72hpf": ROOT + r"\72hpf Filtered Nuclei Stacks",
+}
+MODEL = ROOT + r"\24hpf.02_Substack_For_Training\models\zf_24hpf_v2-50e"
+# Slices used for training/testing (taken from the file names) are skipped
+TRAIN_TEST_FOLDERS = [
+    ROOT + r"\24hpf.02_Substack_For_Training\Individual Slides\Train_Loss",
+    ROOT + r"\24hpf.02_Substack_For_Training\Individual Slides\Test_Loss",
+    ROOT + r"\72hpf.01_Substack_For_Training\Individual Slides\Train_Loss",
+    ROOT + r"\72hpf.01_Substack_For_Training\Individual Slides\Test_Loss",
+]
+OUT = ROOT + r"\Full_Stack_Results_V2"
+
+SLICE_STEP = 10         # segment every 10th slice = 5 um apart (z-step 0.5 um)
+EXCLUDE_BUFFER = 3      # also skip slices within +/- this many of a training/test slice
+MIN_AREA_PX = 100       # objects smaller than this are flagged as debris (keep = False)
+
+# Field of view (um) across the image. Pixel size = field of view / actual image width in pixels.
+FIELD_OF_VIEW_UM = {k: 246.94 for k in ("24hpf02", "24hpf03", "24hpf05", "72hpf01", "72hpf02", "72hpf04")}
+EXPECTED_PIXELS = 2304
+
+# Median predicted/true area from the model's test slides (one stack per timepoint).
+# Corrected area = measured area / ratio. Assumed to hold for the other stacks of the same timepoint.
+BIAS_RATIO = {"24hpf": 0.969, "72hpf": 0.847}
+
+# Segmentation profile. "default" = Cellpose defaults (validated, bias ratios above).
+# After running test_gui_settings.py you can choose "gui_thresholds" or "gui_full": the settings AND the bias
+# ratios are then read from profiles.json, so the correction always matches the settings that were scored.
+PROFILE = "default"
+PROFILE_FILE = ROOT + r"\72hpf.01_Substack_For_Training\evaluation_gui_settings\profiles.json"
+EVAL_KWARGS = dict(batch_size=1)
+# ================================================================
+
+
+def apply_profile():
+    """Set the Cellpose settings, bias ratios and output folder for the chosen PROFILE."""
+    global EVAL_KWARGS, BIAS_RATIO, OUT
+    if PROFILE == "default":
+        return
+    import json
+    if not os.path.exists(PROFILE_FILE):
+        sys.exit(f"PROFILE is '{PROFILE}' but {PROFILE_FILE} does not exist. Run test_gui_settings.py first.")
+    with open(PROFILE_FILE) as fh:
+        prof = json.load(fh).get(PROFILE)
+    if not prof or any(prof["bias"].get(tp) is None for tp in ("24hpf", "72hpf")):
+        sys.exit(f"Profile '{PROFILE}' is missing from profiles.json or has no size-bias ratios.")
+    EVAL_KWARGS = dict(batch_size=1, **prof["kwargs"])
+    BIAS_RATIO = {tp: float(prof["bias"][tp]) for tp in ("24hpf", "72hpf")}
+    OUT = OUT + "_" + PROFILE                     # keep masks from different settings apart
+    print(f"Using profile '{PROFILE}': {prof['kwargs']}")
+    print(f"Bias ratios from the test slides: {BIAS_RATIO}\nOutput folder: {OUT}")
+
+
+def norm_key(stem):
+    """'C2-24hpf.02 FIJI ...' / '24hpf_05' / 'NucChan-72hpf_01-...' -> '24hpf02' / '24hpf05' / '72hpf01'"""
+    m = re.search(r"(\d+hpf)[._\-\s]*0*(\d+)", stem, flags=re.I)
+    if m:
+        return f"{m.group(1).lower()}{int(m.group(2)):02d}"
+    return re.sub(r"[^a-z0-9]", "", stem.lower())
+
+
+def training_slices():
+    """{stack key: set of slice numbers} read from the training/test file names (numbers count from 1)."""
+    out = {}
+    for folder in TRAIN_TEST_FOLDERS:
+        for f in glob.glob(os.path.join(folder, "*.tif")) + glob.glob(os.path.join(folder, "*.tiff")):
+            stem = os.path.splitext(os.path.basename(f))[0]
+            nums = re.findall(r"\d+", stem)
+            if len(nums) >= 2:
+                out.setdefault(norm_key(stem), set()).add(int(nums[-1]))
+    return out
+
+
+def tag_pixel_size(tif):
+    """um per pixel from the TIFF resolution tag (ImageJ stores pixels per micron), or None."""
+    try:
+        meta = tif.imagej_metadata or {}
+        unit = str(meta.get("unit", "")).lower()
+        tag = tif.pages[0].tags.get("XResolution")
+        if tag is None or unit not in ("micron", "um", "\u00b5m", "\u03bcm", "microns"):
+            return None
+        num, den = tag.value
+        um = den / num
+        return um if 0.01 < um < 5 else None
+    except Exception:
+        return None
+
+
+def discover():
+    """Find every stack, read its size/dtype/pixel size, and plan which slices to segment."""
+    excluded = training_slices()
+    stacks = []
+    for tp, folder in STACK_DIRS.items():
+        files = sorted(glob.glob(os.path.join(folder, "*.tif")) + glob.glob(os.path.join(folder, "*.tiff")))
+        if not files:
+            print(f"WARNING: no .tif files found in {folder}")
+        for path in files:
+            stem = os.path.splitext(os.path.basename(path))[0]
+            key = norm_key(stem)
+            with tifffile.TiffFile(path) as t:
+                shape = t.series[0].shape
+                dtype = str(t.series[0].dtype)
+                tagpx = tag_pixel_size(t)
+            n = shape[0] if len(shape) >= 3 else 1
+            width = shape[-1]
+            notes = []
+            px = None
+            if key in FIELD_OF_VIEW_UM:
+                px = FIELD_OF_VIEW_UM[key] / width
+                if width != EXPECTED_PIXELS:
+                    notes.append(f"image is {width} px wide, not {EXPECTED_PIXELS}; the model was trained at {EXPECTED_PIXELS}")
+                if tagpx and abs(tagpx - px) / px > 0.02:
+                    notes.append(f"form gives {px:.4f} um/px but the TIFF tag says {tagpx:.4f}")
+            elif tagpx:
+                px = tagpx
+                notes.append("not in FIELD_OF_VIEW_UM; using the TIFF tag")
+            ex = excluded.get(key, set())
+            idxs = []
+            for i in range(SLICE_STEP // 2, n, SLICE_STEP):
+                num = i + 1
+                if any(abs(num - e) <= EXCLUDE_BUFFER for e in ex):
+                    continue
+                idxs.append(i)
+            stacks.append(dict(timepoint=tp, key=key, path=path, name=os.path.basename(path), n=n,
+                               shape=shape, dtype=dtype, px=px, notes=notes, excluded=sorted(ex), idxs=idxs))
+    return stacks
+
+
+def print_plan(stacks):
+    print(f"\n{'stack':10s}{'timepoint':10s}{'slices':>7s}{'dtype':>8s}{'um/px':>9s}{'planned':>9s}  file")
+    for s in stacks:
+        px = f"{s['px']:.4f}" if s["px"] else "MISSING"
+        print(f"{s['key']:10s}{s['timepoint']:10s}{s['n']:>7d}{s['dtype']:>8s}{px:>9s}{len(s['idxs']):>9d}  {s['name']}")
+        if s["excluded"]:
+            print(f"{'':10s}training/test slices found for this stack: {s['excluded']}")
+        for note in s["notes"]:
+            print(f"{'':10s}NOTE: {note}")
+    total = sum(len(s["idxs"]) for s in stacks)
+    print(f"\nTotal planned slices: {total} (about {total * 100 / 3600:.1f} h at 100 s per slice)")
+    counts = {}
+    for s in stacks:
+        counts[s["timepoint"]] = counts.get(s["timepoint"], 0) + 1
+    print("Stacks per timepoint:", counts)
+
+
+def mask_path(s, num):
+    return os.path.join(OUT, "masks", s["key"], f"slice_{num:04d}.tif")
+
+
+class PlaneReader:
+    """Reads single slices from big ImageJ stacks without loading a whole stack where possible."""
+
+    def __init__(self, path, n):
+        self.path, self.n = path, n
+        self.mm = None
+        self.full = None
+        try:
+            mm = tifffile.memmap(path)
+            if mm.ndim >= 3 and mm.shape[0] == n:
+                self.mm = mm
+        except Exception:
+            pass
+
+    def get(self, idx):
+        if self.mm is not None:
+            return np.squeeze(np.array(self.mm[idx]))
+        try:
+            with tifffile.TiffFile(self.path) as t:
+                if len(t.pages) == self.n:
+                    return np.squeeze(t.pages[idx].asarray())
+        except Exception:
+            pass
+        if self.full is None:                    # last resort: load the whole stack once
+            print("  (reading the whole stack into memory; this is slow but only happens once)", flush=True)
+            with tifffile.TiffFile(self.path) as t:
+                self.full = t.series[0].asarray()
+        return np.squeeze(self.full[idx])
+
+
+def stack_order(stacks):
+    """Alternate 24hpf and 72hpf stacks so a partial run is balanced; each stack is finished before the next."""
+    by_tp = {}
+    for s in stacks:
+        by_tp.setdefault(s["timepoint"], []).append(s)
+    order, lists = [], list(by_tp.values())
+    for i in range(max(len(l) for l in lists)):
+        for l in lists:
+            if i < len(l):
+                order.append(l[i])
+    return order
+
+
+def save_mask(masks, out):
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    tmp = out[:-4] + ".tmp.tif"
+    try:
+        tifffile.imwrite(tmp, masks, compression="zlib")
+    except Exception:
+        tifffile.imwrite(tmp, masks)             # compression unavailable: write uncompressed
+    os.replace(tmp, out)                         # a file only appears once it is complete
+
+
+def segment(stacks):
+    from cellpose import io, models
+    import torch
+    io.logger_setup()
+
+    plan = [(s, i) for s in stack_order(stacks) for i in s["idxs"]]
+    todo = [(s, i) for s, i in plan if not os.path.exists(mask_path(s, i + 1))]
+    print(f"\n{len(plan)} slices planned, {len(plan) - len(todo)} already done, {len(todo)} to segment")
+    if not todo:
+        return
+    model = models.CellposeModel(gpu=True, pretrained_model=MODEL)
+    readers = {}
+    t_start = time.time()
+    for k, (s, i) in enumerate(todo, 1):
+        t0 = time.time()
+        if s["key"] not in readers:
+            readers = {s["key"]: PlaneReader(s["path"], s["n"])}    # keep only the current stack open
+        img = readers[s["key"]].get(i)
+        masks = np.squeeze(model.eval(img, **EVAL_KWARGS)[0])
+        masks = masks.astype(np.uint16 if masks.max() < 65535 else np.uint32)
+        save_mask(masks, mask_path(s, i + 1))
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        done_t = time.time() - t_start
+        eta = done_t / k * (len(todo) - k)
+        print(f"[{k}/{len(todo)}] {s['key']} slice {i + 1}: {int(masks.max())} nuclei, "
+              f"{time.time() - t0:.0f}s | elapsed {done_t / 60:.0f} min, about {eta / 60:.0f} min left", flush=True)
+
+
+def measure(stacks):
+    try:
+        from skimage.measure import regionprops_table
+    except ImportError:
+        sys.exit("scikit-image is needed for measuring. Run:  pip install scikit-image")
+
+    props = ("label", "area", "perimeter", "major_axis_length", "minor_axis_length",
+             "eccentricity", "solidity", "orientation", "centroid", "bbox")
+    cols = ["stack", "timepoint", "slice", "label", "area_px", "area_um2", "area_um2_bias_corrected",
+            "equiv_diameter_um", "major_axis_um", "minor_axis_um", "aspect_ratio", "eccentricity",
+            "solidity", "circularity", "orientation_rad", "centroid_row_px", "centroid_col_px",
+            "touches_border", "keep"]
+    rows = []
+    for s in stacks:
+        if not s["px"]:
+            print(f"Skipping {s['key']}: no pixel size known")
+            continue
+        for f in sorted(glob.glob(os.path.join(OUT, "masks", s["key"], "slice_*.tif"))):
+            if f.endswith(".tmp.tif"):
+                continue
+            num = int(re.search(r"slice_(\d+)", f).group(1))
+            m = tifffile.imread(f)
+            if m.max() == 0:
+                continue
+            p = regionprops_table(m, properties=props)
+            H, W = m.shape
+            px = s["px"]
+            area_um2 = p["area"] * px ** 2
+            minor = np.where(p["minor_axis_length"] > 0, p["minor_axis_length"], np.nan)
+            per = np.where(p["perimeter"] > 0, p["perimeter"], np.nan)
+            touches = ((p["bbox-0"] == 0) | (p["bbox-1"] == 0) | (p["bbox-2"] == H) | (p["bbox-3"] == W))
+            keep = (~touches) & (p["area"] >= MIN_AREA_PX)
+            for i in range(len(p["label"])):
+                rows.append([s["key"], s["timepoint"], num, int(p["label"][i]), int(p["area"][i]),
+                             area_um2[i], area_um2[i] / BIAS_RATIO[s["timepoint"]],
+                             np.sqrt(4 * area_um2[i] / np.pi), p["major_axis_length"][i] * px,
+                             p["minor_axis_length"][i] * px, p["major_axis_length"][i] / minor[i],
+                             p["eccentricity"][i], p["solidity"][i],
+                             min(1.0, 4 * np.pi * p["area"][i] / per[i] ** 2),
+                             p["orientation"][i], p["centroid-0"][i], p["centroid-1"][i],
+                             bool(touches[i]), bool(keep[i])])
+    if not rows:
+        sys.exit("No masks found to measure. Run the segmentation first.")
+
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "all_nuclei.csv"), "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(cols); w.writerows(rows)
+
+    arr = {c: np.array([r[i] for r in rows]) for i, c in enumerate(cols)}
+    kept = arr["keep"].astype(bool)
+
+    # per slice
+    ps_rows = []
+    for key in sorted(set(arr["stack"])):
+        for sl in sorted(set(arr["slice"][arr["stack"] == key])):
+            sel = (arr["stack"] == key) & (arr["slice"] == sl)
+            k = sel & kept
+            tp = arr["timepoint"][sel][0]
+            ps_rows.append([key, tp, int(sl), int(sel.sum()), int(k.sum()),
+                            float(np.mean(arr["area_um2"][k])) if k.any() else "",
+                            float(np.median(arr["area_um2"][k])) if k.any() else ""])
+    with open(os.path.join(OUT, "per_slice_summary.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["stack", "timepoint", "slice", "n_objects", "n_kept", "mean_area_um2", "median_area_um2"])
+        w.writerows(ps_rows)
+
+    # per stack (the unit for statistics). "spaced" = every second sampled slice (10 um apart): a check
+    # that the result does not depend on neighbouring sampled slices re-measuring the same nuclei.
+    st_rows = []
+    for key in sorted(set(arr["stack"])):
+        in_stack = arr["stack"] == key
+        k = in_stack & kept
+        tp = arr["timepoint"][in_stack][0]
+        slices = sorted(set(arr["slice"][in_stack]))
+        spaced = set(slices[::2])
+        k2 = k & np.isin(arr["slice"], list(spaced))
+        def mean(c, sel=k): return float(np.mean(arr[c][sel])) if sel.any() else ""
+        st_rows.append([key, tp, len(slices), int(k.sum()), mean("area_um2"),
+                        float(np.median(arr["area_um2"][k])) if k.any() else "",
+                        mean("area_um2_bias_corrected"), mean("aspect_ratio"), mean("solidity"), mean("circularity"),
+                        mean("area_um2", k2), mean("area_um2_bias_corrected", k2)])
+    hdr = ["stack", "timepoint", "n_slices", "n_nuclei_kept", "mean_area_um2", "median_area_um2",
+           "mean_area_um2_bias_corrected", "mean_aspect_ratio", "mean_solidity", "mean_circularity",
+           "mean_area_um2_spaced_check", "mean_area_um2_bias_corrected_spaced_check"]
+    with open(os.path.join(OUT, "per_stack_summary.csv"), "w", newline="") as fh:
+        w = csv.writer(fh); w.writerow(hdr); w.writerows(st_rows)
+
+    # per timepoint: mean and SD of the per-stack means (n = number of stacks)
+    tp_rows = []
+    for tp in sorted(set(r[1] for r in st_rows)):
+        grp = [r for r in st_rows if r[1] == tp and r[4] != ""]
+        row = [tp, len(grp)]
+        for ci in (4, 6, 7, 8, 9):
+            v = np.array([r[ci] for r in grp], float)
+            row += [float(v.mean()), float(v.std(ddof=1)) if len(v) > 1 else ""]
+        tp_rows.append(row)
+    with open(os.path.join(OUT, "per_timepoint_summary.csv"), "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["timepoint", "n_stacks", "area_um2_mean", "area_um2_sd", "area_corrected_mean", "area_corrected_sd",
+                    "aspect_ratio_mean", "aspect_ratio_sd", "solidity_mean", "solidity_sd",
+                    "circularity_mean", "circularity_sd"])
+        w.writerows(tp_rows)
+
+    print(f"\nMeasured {len(rows)} objects ({int(kept.sum())} kept after border/size filter).")
+    print("\nPer stack:")
+    for r in st_rows:
+        print(f"  {r[0]} ({r[1]}): {r[2]} slices, {r[3]} nuclei, mean area {r[4]:.1f} um2, "
+              f"bias-corrected {r[6]:.1f} um2, aspect {r[7]:.2f}")
+    print("\nPer timepoint (mean of stack means):")
+    for r in tp_rows:
+        sd = f"{r[3]:.1f}" if r[3] != "" else "n/a"
+        print(f"  {r[0]}: n = {r[1]} stacks, area {r[2]:.1f} um2 (SD {sd}), corrected {r[4]:.1f} um2")
+    print("\nSaved to", OUT)
+    print("  all_nuclei.csv, per_slice_summary.csv, per_stack_summary.csv, per_timepoint_summary.csv, masks\\")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--check", action="store_true", help="only list stacks and the slices that would be segmented")
+    ap.add_argument("--measure-only", action="store_true", help="measure existing masks, no segmentation")
+    ap.add_argument("--profile", help="override PROFILE: default, gui_thresholds, mild_cellprob ...")
+    a = ap.parse_args()
+
+    global PROFILE
+    if a.profile:
+        PROFILE = a.profile
+    apply_profile()
+    stacks = discover()
+    print_plan(stacks)
+    if not stacks:
+        sys.exit("No stacks found. Check STACK_DIRS.")
+    missing = [s["key"] for s in stacks if not s["px"]]
+    if missing:
+        sys.exit(f"\nNo pixel size for: {missing}. Add them to FIELD_OF_VIEW_UM.")
+    if a.check:
+        return
+    if not a.measure_only:
+        segment(stacks)
+    measure(stacks)
+
+
+if __name__ == "__main__":
+    main()
