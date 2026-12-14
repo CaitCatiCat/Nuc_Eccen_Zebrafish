@@ -18,7 +18,7 @@ It includes the code used to complete the data generation and analysis parts of 
 
 ### Setting up the environment:
 #### Cellpose requirements
-We use Python version 3.14 and used Cellpose GUI and command line through the VScode interface.
+We use Python version 3.12 and used Cellpose GUI and command line through the VScode interface.
 
 #### Part 2 - Statistical Tests requirements
 [see imports in imports section of notebooks)
