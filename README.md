@@ -1,9 +1,7 @@
 # Nuc_Eccen_Zebrafish
 Pipeline to analyse .tiff files produced from zebrafish myotome nuclei and cell boundary investigations, with main investigations into nuclear eccentricity and volume. Data from Mendieta-Serrano et. al, 2025.
 
-This repository 
-
-It includes the code used to complete the data generation and analysis parts of MS202's project (26/27).
+This repository includes the code used to complete the data generation and analysis parts of MS202's project (26/27).
 
 
 ### Data Inputs:
